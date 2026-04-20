@@ -1181,6 +1181,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // check if we should start a new split based on the sources of the current node
             bool need_new_split = false;
             if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                // Count how many new cross-backend input copies this node would add to the
+                // current split. An input is "new" if it lives on a different backend, is
+                // not natively supported there, and has not yet been copied for this split.
+                // Use a small dedup array to avoid counting the same tensor twice when it
+                // appears in multiple src slots (e.g. in-place ops).
+                //
+                // The split->n_inputs > 0 guard above relies on this invariant: a fresh
+                // split (n_inputs = 0) can always absorb every src of a single node
+                // because each node has at most GGML_MAX_SRC sources.
+                static_assert(GGML_MAX_SRC <= GGML_SCHED_MAX_SPLIT_INPUTS,
+                    "split-input overflow check assumes a single node cannot require "
+                    "more inputs than a split can hold");
+                int new_inputs = 0;
+                size_t counted_ids[GGML_MAX_SRC] = {};
+                int n_counted = 0;
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -1195,17 +1210,25 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             break;
                         }
                     }
-                    // check if the split has too many inputs
-                    // FIXME: count the number of inputs instead of only checking when full
-                    if (split->n_inputs == GGML_SCHED_MAX_SPLIT_INPUTS) {
-                        const size_t id = hash_id(src);
-                        int src_backend_id = sched->hv_tensor_backend_ids[id];
-                        bool supported = ggml_backend_sched_buffer_supported(sched, src, cur_backend_id);
-                        if (src_backend_id != cur_backend_id && tensor_id_copy(id, cur_backend_id, 0) == NULL && !supported) {
-                            need_new_split = true;
-                            break;
+                    // count new cross-backend inputs that would be added to this split
+                    const size_t id = hash_id(src);
+                    const int src_backend_id = sched->hv_tensor_backend_ids[id];
+                    const bool supported = ggml_backend_sched_buffer_supported(sched, src, cur_backend_id);
+                    if (src_backend_id != cur_backend_id && !supported &&
+                            tensor_id_copy(id, cur_backend_id, 0) == NULL) {
+                        // deduplicate: the same tensor may appear in multiple src slots
+                        bool already_counted = false;
+                        for (int k = 0; k < n_counted; k++) {
+                            if (counted_ids[k] == id) { already_counted = true; break; }
+                        }
+                        if (!already_counted) {
+                            counted_ids[n_counted++] = id;
+                            new_inputs++;
                         }
                     }
+                }
+                if (!need_new_split && split->n_inputs + new_inputs > GGML_SCHED_MAX_SPLIT_INPUTS) {
+                    need_new_split = true;
                 }
             }
 
